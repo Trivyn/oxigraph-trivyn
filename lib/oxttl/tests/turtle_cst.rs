@@ -137,14 +137,11 @@ fn remove_parent_class() {
 fn add_class_appends_statement() {
     let mut cst = parse(ONT);
     let cat_iri = NamedNode::new_unchecked("http://example.com/ont#Cat");
-    let rdf_type =
-        NamedNode::new_unchecked("http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
-    let owl_class: Term =
-        NamedNode::new_unchecked("http://www.w3.org/2002/07/owl#Class").into();
+    let rdf_type = NamedNode::new_unchecked("http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
+    let owl_class: Term = NamedNode::new_unchecked("http://www.w3.org/2002/07/owl#Class").into();
     let sub_class_of = NamedNode::new_unchecked("http://www.w3.org/2000/01/rdf-schema#subClassOf");
     let mammal: Term = NamedNode::new_unchecked("http://example.com/ont#Mammal").into();
-    let label_iri =
-        NamedNode::new_unchecked("http://www.w3.org/2000/01/rdf-schema#label");
+    let label_iri = NamedNode::new_unchecked("http://www.w3.org/2000/01/rdf-schema#label");
     let label_obj: Term = Literal::new_simple_literal("Cat").into();
 
     let s = cst.add_statement(cat_iri.clone().into());
