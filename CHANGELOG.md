@@ -1,3 +1,50 @@
+# [0.5.13] - 2026-10-22
+
+### Fixed
+- SPARQL: improve join cost estimates and `OPTIONAL` planning to avoid quadratic scaling for joins on foreign keys.
+- SPARQL: preserve input bindings during type inference for subqueries, fixing joins that lost their keys after a `LATERAL` subquery.
+- SPARQL: allow for-loop left joins for nested `OPTIONAL` patterns while preserving input-dependent `BIND` expressions and conflicting bindings.
+- RocksDB: fix copying read options with recent RocksDB versions.
+
+
+# [0.5.12] - 2026-10-18
+
+### Removed
+- Python 3.8 and 3.13 free-threaded build variant support
+
+### Changed
+- SPARQL: fix arithmetic grouping around signed numeric literals and group operators of equal precedence from left to right.
+- SPARQL Update: apply all deletions before insertions and make `LOAD SILENT` atomic, including creation of empty destination graphs.
+- SPARQL: fix filter scope in nested `OPTIONAL` groups and propagation through subquery projections.
+- SPARQL: fix implicit aggregation over empty inputs, `IF` type inference, and simplification of `LATERAL` joins around `OPTIONAL`.
+- SPARQL: allow nonpositive `SUBSTR` starting positions.
+- SPARQL: avoid panics when explaining expressions that cannot be serialized as SPARQL.
+- SPARQL: fix equality on `rdf:dirLangString` literals.
+- Datatypes: fix rounding, decimal multiplication and formatting, month subtraction, and negative fractional timestamps.
+- RDF terms: fix parsing of numeric literals within triple terms.
+
+
+# [0.5.11] - 2026-09-02
+
+### Changed
+- CLI: Set `load` command exit status to failed if any of the loaded files fails to load.
+- HTTP server: fixes repeated URL query arguments support like `default-graph-uri`.
+
+
+# [0.5.10] - 2026-08-30
+
+### Changed
+- Turtle-like languages: allow blank node ids with multiple consecutive dots (these are allowed in the Turtle grammar).
+- SPARQL: optimize properly joins nested inside other joins.
+  This might significantly affect the speed of some queries.
+- SPARQL: fixes the type inference one on the `IF` function and equality simplification on literals.
+- SPARQL: properly large strings effective boolean value to `true` (and not `false`...).
+- SPARQL: fixes `CLEAR NAMED` on the RocksDB storage when there are more than 100k named graphs.
+- SPARQL: fixes validation of `xsd:dateTime` and `xsd:time`: times like `24:01:01` where wrongly considered valid.
+- HTTP endpoint: fix HTTP status code returned on `/store` POST requests.
+- HTTP endpoint: make `PUT` requests on `/store` database changes properly atomic
+
+
 # [0.5.9] - 2026-06-17
 
 ### Changed
