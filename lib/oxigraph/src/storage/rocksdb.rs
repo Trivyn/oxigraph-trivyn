@@ -399,7 +399,7 @@ impl RocksDbStorage {
             }
         }
         let mut transaction = self.start_readable_transaction()?;
-        transaction.clear_encoded_graph(graph_name)?;
+        removed += transaction.clear_encoded_graph(graph_name)?;
         transaction.commit()?;
         Ok(removed)
     }
@@ -1360,10 +1360,12 @@ impl RocksDbStorageReadableTransaction<'_> {
     }
 
     pub fn clear_graph(&mut self, graph_name: GraphNameRef<'_>) -> Result<(), StorageError> {
-        self.clear_encoded_graph(&graph_name.into())
+        self.clear_encoded_graph(&graph_name.into())?;
+        Ok(())
     }
 
-    fn clear_encoded_graph(&mut self, graph_name: &EncodedTerm) -> Result<(), StorageError> {
+    /// Removes every quad of the graph and returns how many it removed.
+    fn clear_encoded_graph(&mut self, graph_name: &EncodedTerm) -> Result<usize, StorageError> {
         // Each batch resumes at the last quad the previous one removed. Rescanning from the
         // graph's start would step over every removal pending in this transaction's batch,
         // which made the clear quadratic in the size of the graph.
@@ -1372,6 +1374,7 @@ impl RocksDbStorageReadableTransaction<'_> {
         } else {
             encode_term(graph_name)
         };
+        let mut removed = 0;
         loop {
             let quads = self
                 .reader()
@@ -1381,11 +1384,12 @@ impl RocksDbStorageReadableTransaction<'_> {
             for quad in &quads {
                 self.remove_encoded(quad);
             }
+            removed += quads.len();
             let Some(last) = quads.last() else {
-                return Ok(());
+                return Ok(removed);
             };
             if quads.len() < BATCH_SIZE {
-                return Ok(());
+                return Ok(removed);
             }
             from.clear();
             if graph_name.is_default_graph() {
