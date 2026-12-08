@@ -844,19 +844,23 @@ impl<'a> Reader<'a> {
     }
 
     pub fn scan_prefix(&self, column_family: &ColumnFamily, prefix: &[u8]) -> Iter<'a> {
-        // We generate the upper bound
-        let upper_bound = {
-            let mut bound = prefix.to_vec();
-            let mut found = false;
-            for c in bound.iter_mut().rev() {
-                if *c < u8::MAX {
-                    *c += 1;
-                    found = true;
-                    break;
-                }
-            }
-            found.then_some(bound)
-        };
+        self.scan_prefix_from(column_family, prefix, prefix)
+    }
+
+    /// Scans the keys starting with `prefix`, from the first one at or after `from` (which
+    /// should itself start with `prefix`).
+    pub fn scan_prefix_from(
+        &self,
+        column_family: &ColumnFamily,
+        prefix: &[u8],
+        from: &[u8],
+    ) -> Iter<'a> {
+        // The exclusive upper bound drops trailing 0xff bytes before incrementing.
+        let upper_bound = prefix.iter().rposition(|&byte| byte < u8::MAX).map(|i| {
+            let mut bound = prefix[..=i].to_vec();
+            bound[i] += 1;
+            bound
+        });
 
         unsafe {
             let options = oxrocksdb_readoptions_create_copy(self.options);
@@ -864,6 +868,10 @@ impl<'a> Reader<'a> {
                 !options.is_null(),
                 "rocksdb_readoptions_create returned null"
             );
+            if prefix.is_empty() && !from.is_empty() {
+                // A resumed full scan must advance past the seek key's extracted prefix.
+                rocksdb_readoptions_set_total_order_seek(options, 1);
+            }
             if let Some(upper_bound) = &upper_bound {
                 rocksdb_readoptions_set_iterate_upper_bound(
                     options,
@@ -888,10 +896,10 @@ impl<'a> Reader<'a> {
                 }
             };
             assert!(!iter.is_null(), "rocksdb_create_iterator returned null");
-            if prefix.is_empty() {
+            if from.is_empty() {
                 rocksdb_iter_seek_to_first(iter);
             } else {
-                rocksdb_iter_seek(iter, prefix.as_ptr().cast(), prefix.len());
+                rocksdb_iter_seek(iter, from.as_ptr().cast(), from.len());
             }
             let is_currently_valid = rocksdb_iter_valid(iter) != 0;
             Iter {
@@ -1348,6 +1356,31 @@ mod tests {
     fn max_open_files_from_fd_limit_requires_minimum_fds() {
         let error = Db::max_open_files_from_fd_limit(95, Db::DEFAULT_FD_RESERVE).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Other);
+    }
+
+    #[test]
+    #[expect(clippy::panic_in_result_fn)]
+    fn resumed_full_scan_crosses_filtered_prefixes() -> Result<(), StorageError> {
+        let dir = TempDir::new()?;
+        // Point-lookup optimization enables prefix Bloom filtering with this extractor.
+        let cf = ColumnFamilyDefinition {
+            name: "filtered",
+            use_iter: false,
+            min_prefix_size: 1,
+            unordered_writes: false,
+        };
+        let db = Db::open_read_write(dir.path(), vec![cf], DbOptions::default())?;
+        let cf = db.column_family("filtered")?;
+        db.insert(&cf, b"a1", b"")?;
+        db.flush()?;
+        db.insert(&cf, b"b1", b"")?;
+
+        let mut transaction = db.start_readable_transaction()?;
+        transaction.remove(&cf, b"a1");
+        let iter = transaction.reader().scan_prefix_from(&cf, b"", b"a1");
+        iter.status()?;
+        assert_eq!(iter.key(), Some(b"b1".as_slice()));
+        Ok(())
     }
 
     #[test]

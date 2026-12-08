@@ -981,6 +981,39 @@ impl Store {
         }
     }
 
+    /// Removes all quads from a graph and returns the number removed by this call.
+    /// The graph stays registered, as with [`Store::clear_graph`].
+    ///
+    /// On disk, each transaction removes at most `batch_size` quads (zero is treated as
+    /// one). Other writers can run between batches. The clear includes quads added between
+    /// batches, so continued insertions can delay completion. Readers may observe a
+    /// partially cleared graph, and completed batches stay committed if a later batch fails.
+    ///
+    /// The in-memory store clears the graph atomically in one transaction regardless of
+    /// `batch_size` and holds the writer lock until it finishes.
+    ///
+    /// Usage example:
+    /// ```
+    /// use oxigraph::model::{NamedNodeRef, QuadRef};
+    /// use oxigraph::store::Store;
+    ///
+    /// let ex = NamedNodeRef::new("http://example.com")?;
+    /// let store = Store::new()?;
+    /// store.insert(QuadRef::new(ex, ex, ex, ex))?;
+    /// assert_eq!(1, store.clear_graph_in_batches(ex, 1000)?);
+    /// assert!(store.is_empty()?);
+    /// assert_eq!(1, store.named_graphs().count());
+    /// # Result::<_, Box<dyn std::error::Error>>::Ok(())
+    /// ```
+    pub fn clear_graph_in_batches<'a>(
+        &self,
+        graph_name: impl Into<GraphNameRef<'a>>,
+        batch_size: usize,
+    ) -> Result<usize, StorageError> {
+        self.storage
+            .clear_graph_in_batches(graph_name.into(), batch_size)
+    }
+
     /// Removes a graph from this store.
     ///
     /// Usage example:

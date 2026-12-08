@@ -755,3 +755,141 @@ impl Drop for DirSaver {
         }
     }
 }
+
+fn numbered_quads(
+    graph: impl Into<GraphNameRef<'static>>,
+    count: usize,
+) -> impl Iterator<Item = Quad> {
+    let graph = graph.into();
+    (0..count).map(move |i| {
+        Quad::new(
+            NamedNode::new_unchecked(format!("http://example.com/s{i}")),
+            NamedNodeRef::new_unchecked("http://example.com/p"),
+            Literal::new_simple_literal(format!("value {i}")),
+            graph,
+        )
+    })
+}
+
+const CLEARED: NamedNodeRef<'static> = NamedNodeRef::new_unchecked("http://example.com/cleared");
+const KEPT: NamedNodeRef<'static> = NamedNodeRef::new_unchecked("http://example.com/kept");
+
+fn assert_cleared(store: &Store) -> Result<(), Box<dyn Error>> {
+    assert_eq!(
+        store
+            .quads_for_pattern(None, None, None, Some(CLEARED.into()))
+            .count(),
+        0
+    );
+    assert_eq!(
+        store
+            .quads_for_pattern(None, None, None, Some(KEPT.into()))
+            .count(),
+        3
+    );
+    assert!(
+        store.contains_named_graph(CLEARED)?,
+        "a cleared graph stays registered"
+    );
+    store.validate()?;
+    Ok(())
+}
+
+/// A clear spanning several of the transaction's internal batches resumes each batch where
+/// the last one stopped, and still removes quads written earlier in the same transaction.
+#[test]
+#[cfg(all(not(target_family = "wasm"), feature = "rocksdb"))]
+fn test_clear_graph_spanning_batches_on_disk() -> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    let store = Store::open(&dir)?;
+    let mut loader = store.bulk_loader();
+    loader.load_quads(numbered_quads(CLEARED, 250_001).chain(numbered_quads(KEPT, 3)))?;
+    loader.commit()?;
+
+    let mut transaction = store.start_transaction()?;
+    let unwritten = Quad::new(
+        NamedNodeRef::new_unchecked("http://example.com/new"),
+        NamedNodeRef::new_unchecked("http://example.com/p"),
+        NamedNodeRef::new_unchecked("http://example.com/o"),
+        CLEARED,
+    );
+    transaction.insert(&unwritten);
+    transaction.clear_graph(CLEARED)?;
+    transaction.commit()?;
+
+    assert_cleared(&store)
+}
+
+#[test]
+#[cfg(all(not(target_family = "wasm"), feature = "rocksdb"))]
+fn test_clear_default_graph_spanning_batches_on_disk() -> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    let store = Store::open(&dir)?;
+    let mut loader = store.bulk_loader();
+    let default_graph = GraphNameRef::DefaultGraph;
+    loader.load_quads(numbered_quads(default_graph, 100_001).chain(numbered_quads(KEPT, 3)))?;
+    loader.commit()?;
+
+    let mut transaction = store.start_transaction()?;
+    transaction.clear_graph(default_graph)?;
+    transaction.commit()?;
+
+    assert_eq!(store.len()?, 3);
+    for quad in numbered_quads(KEPT, 3) {
+        assert!(store.contains(&quad)?);
+    }
+    store.validate()?;
+    Ok(())
+}
+
+#[test]
+fn test_clear_graph_in_batches() -> Result<(), Box<dyn Error>> {
+    let store = Store::new()?;
+    store.extend(numbered_quads(CLEARED, 25).chain(numbered_quads(KEPT, 3)))?;
+    assert_eq!(store.clear_graph_in_batches(CLEARED, 10)?, 25);
+    assert_cleared(&store)
+}
+
+#[test]
+#[cfg(all(not(target_family = "wasm"), feature = "rocksdb"))]
+fn test_clear_preserves_adjacent_blank_node_graph() -> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    let store = Store::open(&dir)?;
+    let target = BlankNode::new_from_unique_id(0xff);
+    let neighbor = BlankNode::new_from_unique_id(0x100);
+    let target_quad = QuadRef::new(rdf::TYPE, rdf::TYPE, rdf::TYPE, &target);
+    let neighbor_quad = QuadRef::new(rdf::TYPE, rdf::TYPE, rdf::TYPE, &neighbor);
+    store.insert(neighbor_quad)?;
+
+    store.insert(target_quad)?;
+    assert_eq!(store.clear_graph_in_batches(&target, 1)?, 1);
+    assert!(!store.contains(target_quad)?);
+    assert!(store.contains(neighbor_quad)?);
+
+    store.insert(target_quad)?;
+    store.clear_graph(&target)?;
+    assert!(!store.contains(target_quad)?);
+    assert!(store.contains(neighbor_quad)?);
+    Ok(())
+}
+
+#[test]
+#[cfg(all(not(target_family = "wasm"), feature = "rocksdb"))]
+fn test_clear_graph_in_batches_on_disk() -> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    let store = Store::open(&dir)?;
+    store.extend(numbered_quads(CLEARED, 25).chain(numbered_quads(KEPT, 3)))?;
+    let default_quads = quads(GraphNameRef::DefaultGraph);
+    store.extend(default_quads.iter().copied())?;
+    assert_eq!(
+        store.clear_graph_in_batches(GraphNameRef::DefaultGraph, 0)?,
+        default_quads.len()
+    );
+    assert_eq!(store.clear_graph_in_batches(CLEARED, 10)?, 25);
+    assert_eq!(
+        store.clear_graph_in_batches(CLEARED, 10)?,
+        0,
+        "nothing left to clear"
+    );
+    assert_cleared(&store)
+}

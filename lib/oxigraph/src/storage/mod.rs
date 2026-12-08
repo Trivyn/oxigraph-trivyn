@@ -105,6 +105,28 @@ impl Storage {
         }
     }
 
+    /// See [`crate::store::Store::clear_graph_in_batches`].
+    #[cfg_attr(
+        not(all(not(target_family = "wasm"), feature = "rocksdb")),
+        expect(clippy::unnecessary_wraps)
+    )]
+    pub fn clear_graph_in_batches(
+        &self,
+        graph_name: GraphNameRef<'_>,
+        batch_size: usize,
+    ) -> Result<usize, StorageError> {
+        let graph_name = graph_name.into();
+        match &self.kind {
+            #[cfg(all(not(target_family = "wasm"), feature = "rocksdb"))]
+            StorageKind::RocksDb(storage) => {
+                storage.clear_graph_in_batches(&graph_name, batch_size)
+            }
+            StorageKind::Memory(storage) => {
+                Ok(storage.clear_graph_in_batches(&graph_name, batch_size))
+            }
+        }
+    }
+
     #[cfg_attr(
         not(all(not(target_family = "wasm"), feature = "rocksdb")),
         expect(clippy::unnecessary_wraps)

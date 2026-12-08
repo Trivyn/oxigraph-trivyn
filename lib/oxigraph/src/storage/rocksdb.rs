@@ -363,6 +363,51 @@ impl RocksDbStorage {
         }
     }
 
+    /// Removes every quad of `graph_name` in transactions of at most `batch_size` quads and
+    /// returns how many it removed; the graph stays registered.
+    ///
+    /// Each batch reads under the writer lock so its count reflects the quads it deletes.
+    /// After reaching the end of the index, scan from the start for concurrent insertions
+    /// behind the cursor.
+    pub fn clear_graph_in_batches(
+        &self,
+        graph_name: &EncodedTerm,
+        batch_size: usize,
+    ) -> Result<usize, StorageError> {
+        let batch_size = batch_size.max(1);
+        let prefix = encode_term(graph_name);
+        let mut from = prefix.clone();
+        let mut removed = 0;
+        loop {
+            let mut transaction = self.start_transaction()?;
+            let snapshot = self.snapshot();
+            let mut count = 0;
+            for quad in snapshot
+                .quads_for_graph_from(graph_name, &from)
+                .take(batch_size)
+            {
+                let quad = quad?;
+                transaction.remove_encoded(&quad);
+                count += 1;
+                if count == batch_size {
+                    from.clear();
+                    // The default graph encodes to an empty prefix, yielding a DSPO key.
+                    write_gspo_quad(&mut from, &quad);
+                }
+            }
+            if count > 0 {
+                transaction.commit()?;
+                removed += count;
+            }
+            if count < batch_size {
+                if from == prefix {
+                    return Ok(removed);
+                }
+                from.clone_from(&prefix);
+            }
+        }
+    }
+
     pub fn start_transaction(&self) -> Result<RocksDbStorageTransaction<'_>, StorageError> {
         // Lock BEFORE creating the write batch, mirroring the memory
         // backend: only one transaction runs at a time (the backend
@@ -744,6 +789,31 @@ impl<'a> RocksDbStorageReader<'a> {
         RocksDbDecodingQuadIterator {
             iter: self.reader.scan_prefix(column_family, prefix),
             encoding,
+        }
+    }
+
+    /// The quads of `graph_name` from the first at or after `from`, an encoded key of the
+    /// graph's index (`gspo`, or `dspo` for the default graph).
+    fn quads_for_graph_from(
+        &self,
+        graph_name: &EncodedTerm,
+        from: &[u8],
+    ) -> RocksDbDecodingQuadIterator<'a> {
+        if graph_name.is_default_graph() {
+            RocksDbDecodingQuadIterator {
+                iter: self
+                    .reader
+                    .scan_prefix_from(&self.storage.dspo_cf, &[], from),
+                encoding: QuadEncoding::Dspo,
+            }
+        } else {
+            let prefix = encode_term(graph_name);
+            RocksDbDecodingQuadIterator {
+                iter: self
+                    .reader
+                    .scan_prefix_from(&self.storage.gspo_cf, &prefix, from),
+                encoding: QuadEncoding::Gspo,
+            }
         }
     }
 
@@ -1298,18 +1368,24 @@ impl RocksDbStorageReadableTransaction<'_> {
     }
 
     fn clear_encoded_graph(&mut self, graph_name: &EncodedTerm) -> Result<(), StorageError> {
+        // Each batch resumes at the last quad the previous one removed. Rescanning from the
+        // graph's start would step over every removal pending in this transaction's batch,
+        // which made the clear quadratic in the size of the graph.
+        let mut from = encode_term(graph_name);
         loop {
             let quads = self
                 .reader()
-                .quads_for_graph(graph_name)
+                .quads_for_graph_from(graph_name, &from)
                 .take(BATCH_SIZE)
                 .collect::<Result<Vec<_>, _>>()?;
             for quad in &quads {
                 self.remove_encoded(quad);
             }
-            if quads.len() < BATCH_SIZE {
+            let Some(last) = quads.get(BATCH_SIZE - 1) else {
                 return Ok(());
-            }
+            };
+            from.clear();
+            write_gspo_quad(&mut from, last);
         }
     }
 
@@ -1735,7 +1811,37 @@ impl<'a> FileBulkLoader<'a> {
 mod tests {
     use super::*;
     use oxrdf::NamedNodeRef;
+    use std::sync::Barrier;
     use tempfile::TempDir;
+
+    #[test]
+    #[expect(clippy::panic_in_result_fn)]
+    fn test_concurrent_graph_clears_count_each_quad_once() -> Result<(), StorageError> {
+        const COUNT: usize = 256;
+        let dir = TempDir::new()?;
+        let storage = RocksDbStorage::open(dir.path())?;
+        let graph = NamedNodeRef::new_unchecked("http://example.com/g");
+        let mut transaction = storage.start_transaction()?;
+        for i in 0..COUNT {
+            let subject = oxrdf::BlankNode::new_from_unique_id(i as u128);
+            transaction.insert(QuadRef::new(&subject, graph, graph, graph));
+        }
+        transaction.commit()?;
+
+        let start = Barrier::new(2);
+        let clear = || {
+            start.wait();
+            storage.clear_graph_in_batches(&graph.into(), 1)
+        };
+        let removed = thread::scope(|scope| {
+            let other = scope.spawn(clear);
+            let first = clear()?;
+            Ok::<_, StorageError>(first + map_thread_result(other.join())??)
+        })?;
+        assert_eq!(removed, COUNT);
+        assert!(storage.snapshot().is_empty()?);
+        Ok(())
+    }
 
     #[test]
     fn test_send_sync() {
