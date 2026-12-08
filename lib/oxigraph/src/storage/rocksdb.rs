@@ -366,42 +366,46 @@ impl RocksDbStorage {
     /// Removes every quad of `graph_name` in transactions of at most `batch_size` quads and
     /// returns how many it removed; the graph stays registered.
     ///
-    /// The quads are read once, from a snapshot, and removed in their encoded form, each
-    /// batch in its own write batch: no term is decoded, other transactions run between
-    /// batches, and memory stays bounded by one batch. A final transaction removes any quad
-    /// added to the graph after the snapshot. Not atomic: a failure leaves part of the
-    /// graph, and a reader can see it partly cleared.
+    /// Each batch reads under the writer lock so its count reflects the quads it deletes.
+    /// After reaching the end of the index, scan from the start for concurrent insertions
+    /// behind the cursor.
     pub fn clear_graph_in_batches(
         &self,
         graph_name: &EncodedTerm,
         batch_size: usize,
     ) -> Result<usize, StorageError> {
         let batch_size = batch_size.max(1);
-        let snapshot = self.snapshot();
-        let mut quads = snapshot.quads_for_graph(graph_name);
+        let prefix = encode_term(graph_name);
+        let mut from = prefix.clone();
         let mut removed = 0;
         loop {
-            let batch = quads
-                .by_ref()
-                .take(batch_size)
-                .collect::<Result<Vec<_>, _>>()?;
-            if batch.is_empty() {
-                break;
-            }
             let mut transaction = self.start_transaction()?;
-            for quad in &batch {
-                transaction.remove_encoded(quad);
+            let snapshot = self.snapshot();
+            let mut count = 0;
+            for quad in snapshot
+                .quads_for_graph_from(graph_name, &from)
+                .take(batch_size)
+            {
+                let quad = quad?;
+                transaction.remove_encoded(&quad);
+                count += 1;
+                if count == batch_size {
+                    from.clear();
+                    // The default graph encodes to an empty prefix, yielding a DSPO key.
+                    write_gspo_quad(&mut from, &quad);
+                }
             }
-            transaction.commit()?;
-            removed += batch.len();
-            if batch.len() < batch_size {
-                break;
+            if count > 0 {
+                transaction.commit()?;
+                removed += count;
+            }
+            if count < batch_size {
+                if from == prefix {
+                    return Ok(removed);
+                }
+                from.clone_from(&prefix);
             }
         }
-        let mut transaction = self.start_readable_transaction()?;
-        removed += transaction.clear_encoded_graph(graph_name)?;
-        transaction.commit()?;
-        Ok(removed)
     }
 
     pub fn start_transaction(&self) -> Result<RocksDbStorageTransaction<'_>, StorageError> {
@@ -1360,21 +1364,14 @@ impl RocksDbStorageReadableTransaction<'_> {
     }
 
     pub fn clear_graph(&mut self, graph_name: GraphNameRef<'_>) -> Result<(), StorageError> {
-        self.clear_encoded_graph(&graph_name.into())?;
-        Ok(())
+        self.clear_encoded_graph(&graph_name.into())
     }
 
-    /// Removes every quad of the graph and returns how many it removed.
-    fn clear_encoded_graph(&mut self, graph_name: &EncodedTerm) -> Result<usize, StorageError> {
+    fn clear_encoded_graph(&mut self, graph_name: &EncodedTerm) -> Result<(), StorageError> {
         // Each batch resumes at the last quad the previous one removed. Rescanning from the
         // graph's start would step over every removal pending in this transaction's batch,
         // which made the clear quadratic in the size of the graph.
-        let mut from = if graph_name.is_default_graph() {
-            Vec::new()
-        } else {
-            encode_term(graph_name)
-        };
-        let mut removed = 0;
+        let mut from = encode_term(graph_name);
         loop {
             let quads = self
                 .reader()
@@ -1384,19 +1381,11 @@ impl RocksDbStorageReadableTransaction<'_> {
             for quad in &quads {
                 self.remove_encoded(quad);
             }
-            removed += quads.len();
-            let Some(last) = quads.last() else {
-                return Ok(removed);
+            let Some(last) = quads.get(BATCH_SIZE - 1) else {
+                return Ok(());
             };
-            if quads.len() < BATCH_SIZE {
-                return Ok(removed);
-            }
             from.clear();
-            if graph_name.is_default_graph() {
-                write_spo_quad(&mut from, last);
-            } else {
-                write_gspo_quad(&mut from, last);
-            }
+            write_gspo_quad(&mut from, last);
         }
     }
 
@@ -1822,7 +1811,37 @@ impl<'a> FileBulkLoader<'a> {
 mod tests {
     use super::*;
     use oxrdf::NamedNodeRef;
+    use std::sync::Barrier;
     use tempfile::TempDir;
+
+    #[test]
+    #[expect(clippy::panic_in_result_fn)]
+    fn test_concurrent_graph_clears_count_each_quad_once() -> Result<(), StorageError> {
+        const COUNT: usize = 256;
+        let dir = TempDir::new()?;
+        let storage = RocksDbStorage::open(dir.path())?;
+        let graph = NamedNodeRef::new_unchecked("http://example.com/g");
+        let mut transaction = storage.start_transaction()?;
+        for i in 0..COUNT {
+            let subject = oxrdf::BlankNode::new_from_unique_id(i as u128);
+            transaction.insert(QuadRef::new(&subject, graph, graph, graph));
+        }
+        transaction.commit()?;
+
+        let start = Barrier::new(2);
+        let clear = || {
+            start.wait();
+            storage.clear_graph_in_batches(&graph.into(), 1)
+        };
+        let removed = thread::scope(|scope| {
+            let other = scope.spawn(clear);
+            let first = clear()?;
+            Ok::<_, StorageError>(first + map_thread_result(other.join())??)
+        })?;
+        assert_eq!(removed, COUNT);
+        assert!(storage.snapshot().is_empty()?);
+        Ok(())
+    }
 
     #[test]
     fn test_send_sync() {

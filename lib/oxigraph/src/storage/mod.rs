@@ -105,7 +105,11 @@ impl Storage {
         }
     }
 
-    /// See [`RocksDbStorage::clear_graph_in_batches`].
+    /// See [`crate::store::Store::clear_graph_in_batches`].
+    #[cfg_attr(
+        not(all(not(target_family = "wasm"), feature = "rocksdb")),
+        expect(clippy::unnecessary_wraps)
+    )]
     pub fn clear_graph_in_batches(
         &self,
         graph_name: GraphNameRef<'_>,

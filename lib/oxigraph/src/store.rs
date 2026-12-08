@@ -981,17 +981,16 @@ impl Store {
         }
     }
 
-    /// Clears a graph in several transactions of at most `batch_size` quads each and returns
-    /// how many quads it removed. The graph stays registered, as with [`Store::clear_graph`].
+    /// Removes all quads from a graph and returns the number removed by this call.
+    /// The graph stays registered, as with [`Store::clear_graph`].
     ///
-    /// Meant for large graphs: [`Store::clear_graph`] removes the whole graph in one
-    /// transaction, whose pending writes all stay in memory and which blocks every other
-    /// writer until it commits. This reads the graph once from a snapshot and removes its
-    /// quads batch by batch, so other writers run between batches, and a final transaction
-    /// removes any quad added to the graph meanwhile.
+    /// On disk, each transaction removes at most `batch_size` quads (zero is treated as
+    /// one). Other writers can run between batches. The clear includes quads added between
+    /// batches, so continued insertions can delay completion. Readers may observe a
+    /// partially cleared graph, and completed batches stay committed if a later batch fails.
     ///
-    /// It is not atomic: if it fails, part of the graph may already be removed, and a
-    /// concurrent reader can see the graph partly cleared.
+    /// The in-memory store clears the graph atomically in one transaction regardless of
+    /// `batch_size` and holds the writer lock until it finishes.
     ///
     /// Usage example:
     /// ```
