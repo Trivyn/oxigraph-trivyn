@@ -844,6 +844,17 @@ impl<'a> Reader<'a> {
     }
 
     pub fn scan_prefix(&self, column_family: &ColumnFamily, prefix: &[u8]) -> Iter<'a> {
+        self.scan_prefix_from(column_family, prefix, prefix)
+    }
+
+    /// Scans the keys starting with `prefix`, from the first one at or after `from` (which
+    /// should itself start with `prefix`).
+    pub fn scan_prefix_from(
+        &self,
+        column_family: &ColumnFamily,
+        prefix: &[u8],
+        from: &[u8],
+    ) -> Iter<'a> {
         // We generate the upper bound
         let upper_bound = {
             let mut bound = prefix.to_vec();
@@ -888,10 +899,10 @@ impl<'a> Reader<'a> {
                 }
             };
             assert!(!iter.is_null(), "rocksdb_create_iterator returned null");
-            if prefix.is_empty() {
+            if from.is_empty() {
                 rocksdb_iter_seek_to_first(iter);
             } else {
-                rocksdb_iter_seek(iter, prefix.as_ptr().cast(), prefix.len());
+                rocksdb_iter_seek(iter, from.as_ptr().cast(), from.len());
             }
             let is_currently_valid = rocksdb_iter_valid(iter) != 0;
             Iter {

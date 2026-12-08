@@ -70,6 +70,19 @@ impl MemoryStorage {
         }
     }
 
+    /// Removes every quad of `graph_name` and returns how many it removed; the graph stays
+    /// registered. One transaction: the in-memory store has no reason to split it.
+    pub fn clear_graph_in_batches(&self, graph_name: &EncodedTerm, _batch_size: usize) -> usize {
+        let mut transaction = self.start_transaction();
+        let removed = transaction
+            .reader()
+            .quads_for_pattern(None, None, None, Some(graph_name))
+            .count();
+        transaction.clear_encoded_graph(graph_name);
+        transaction.commit();
+        removed
+    }
+
     pub fn start_transaction(&self) -> MemoryStorageTransaction<'_> {
         // We ensure there is only one transaction running
         let transaction_guard = self.transaction_lock.lock();

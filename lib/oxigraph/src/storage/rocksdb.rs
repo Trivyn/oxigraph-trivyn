@@ -363,6 +363,47 @@ impl RocksDbStorage {
         }
     }
 
+    /// Removes every quad of `graph_name` in transactions of at most `batch_size` quads and
+    /// returns how many it removed; the graph stays registered.
+    ///
+    /// The quads are read once, from a snapshot, and removed in their encoded form, each
+    /// batch in its own write batch: no term is decoded, other transactions run between
+    /// batches, and memory stays bounded by one batch. A final transaction removes any quad
+    /// added to the graph after the snapshot. Not atomic: a failure leaves part of the
+    /// graph, and a reader can see it partly cleared.
+    pub fn clear_graph_in_batches(
+        &self,
+        graph_name: &EncodedTerm,
+        batch_size: usize,
+    ) -> Result<usize, StorageError> {
+        let batch_size = batch_size.max(1);
+        let snapshot = self.snapshot();
+        let mut quads = snapshot.quads_for_graph(graph_name);
+        let mut removed = 0;
+        loop {
+            let batch = quads
+                .by_ref()
+                .take(batch_size)
+                .collect::<Result<Vec<_>, _>>()?;
+            if batch.is_empty() {
+                break;
+            }
+            let mut transaction = self.start_transaction()?;
+            for quad in &batch {
+                transaction.remove_encoded(quad);
+            }
+            transaction.commit()?;
+            removed += batch.len();
+            if batch.len() < batch_size {
+                break;
+            }
+        }
+        let mut transaction = self.start_readable_transaction()?;
+        transaction.clear_encoded_graph(graph_name)?;
+        transaction.commit()?;
+        Ok(removed)
+    }
+
     pub fn start_transaction(&self) -> Result<RocksDbStorageTransaction<'_>, StorageError> {
         // Lock BEFORE creating the write batch, mirroring the memory
         // backend: only one transaction runs at a time (the backend
@@ -744,6 +785,31 @@ impl<'a> RocksDbStorageReader<'a> {
         RocksDbDecodingQuadIterator {
             iter: self.reader.scan_prefix(column_family, prefix),
             encoding,
+        }
+    }
+
+    /// The quads of `graph_name` from the first at or after `from`, an encoded key of the
+    /// graph's index (`gspo`, or `dspo` for the default graph).
+    fn quads_for_graph_from(
+        &self,
+        graph_name: &EncodedTerm,
+        from: &[u8],
+    ) -> RocksDbDecodingQuadIterator<'a> {
+        if graph_name.is_default_graph() {
+            RocksDbDecodingQuadIterator {
+                iter: self
+                    .reader
+                    .scan_prefix_from(&self.storage.dspo_cf, &[], from),
+                encoding: QuadEncoding::Dspo,
+            }
+        } else {
+            let prefix = encode_term(graph_name);
+            RocksDbDecodingQuadIterator {
+                iter: self
+                    .reader
+                    .scan_prefix_from(&self.storage.gspo_cf, &prefix, from),
+                encoding: QuadEncoding::Gspo,
+            }
         }
     }
 
@@ -1298,17 +1364,34 @@ impl RocksDbStorageReadableTransaction<'_> {
     }
 
     fn clear_encoded_graph(&mut self, graph_name: &EncodedTerm) -> Result<(), StorageError> {
+        // Each batch resumes at the last quad the previous one removed. Rescanning from the
+        // graph's start would step over every removal pending in this transaction's batch,
+        // which made the clear quadratic in the size of the graph.
+        let mut from = if graph_name.is_default_graph() {
+            Vec::new()
+        } else {
+            encode_term(graph_name)
+        };
         loop {
             let quads = self
                 .reader()
-                .quads_for_graph(graph_name)
+                .quads_for_graph_from(graph_name, &from)
                 .take(BATCH_SIZE)
                 .collect::<Result<Vec<_>, _>>()?;
             for quad in &quads {
                 self.remove_encoded(quad);
             }
+            let Some(last) = quads.last() else {
+                return Ok(());
+            };
             if quads.len() < BATCH_SIZE {
                 return Ok(());
+            }
+            from.clear();
+            if graph_name.is_default_graph() {
+                write_spo_quad(&mut from, last);
+            } else {
+                write_gspo_quad(&mut from, last);
             }
         }
     }

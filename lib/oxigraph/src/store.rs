@@ -981,6 +981,40 @@ impl Store {
         }
     }
 
+    /// Clears a graph in several transactions of at most `batch_size` quads each and returns
+    /// how many quads it removed. The graph stays registered, as with [`Store::clear_graph`].
+    ///
+    /// Meant for large graphs: [`Store::clear_graph`] removes the whole graph in one
+    /// transaction, whose pending writes all stay in memory and which blocks every other
+    /// writer until it commits. This reads the graph once from a snapshot and removes its
+    /// quads batch by batch, so other writers run between batches, and a final transaction
+    /// removes any quad added to the graph meanwhile.
+    ///
+    /// It is not atomic: if it fails, part of the graph may already be removed, and a
+    /// concurrent reader can see the graph partly cleared.
+    ///
+    /// Usage example:
+    /// ```
+    /// use oxigraph::model::{NamedNodeRef, QuadRef};
+    /// use oxigraph::store::Store;
+    ///
+    /// let ex = NamedNodeRef::new("http://example.com")?;
+    /// let store = Store::new()?;
+    /// store.insert(QuadRef::new(ex, ex, ex, ex))?;
+    /// assert_eq!(1, store.clear_graph_in_batches(ex, 1000)?);
+    /// assert!(store.is_empty()?);
+    /// assert_eq!(1, store.named_graphs().count());
+    /// # Result::<_, Box<dyn std::error::Error>>::Ok(())
+    /// ```
+    pub fn clear_graph_in_batches<'a>(
+        &self,
+        graph_name: impl Into<GraphNameRef<'a>>,
+        batch_size: usize,
+    ) -> Result<usize, StorageError> {
+        self.storage
+            .clear_graph_in_batches(graph_name.into(), batch_size)
+    }
+
     /// Removes a graph from this store.
     ///
     /// Usage example:
